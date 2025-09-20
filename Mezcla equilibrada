@@ -1,0 +1,202 @@
+# Ordenamiento externo (mezcla equilibrada multi-vía) para un caso real:
+# Archivo grande de ventas: fecha, cliente, total
+# Resultado "entre la data": cliente con mayor gasto total y CSV de agregados.
+
+import csv
+import heapq
+import os
+import tempfile
+from typing import List, Callable, Tuple
+
+def dividir_en_bloques_csv(archivo_csv: str,
+                           col_key: str,
+                           block_size: int = 50_000,
+                           numeric_key: bool = False) -> Tuple[List[str], List[str]]:
+    """
+    Lee un CSV grande en bloques, ordena cada bloque por 'col_key'
+    y escribe cada bloque ordenado en un archivo temporal.
+    Devuelve la lista de rutas a bloques y el orden de columnas (fieldnames).
+    """
+    bloques = []
+    with open(archivo_csv, "r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        if not fieldnames or col_key not in fieldnames:
+            raise ValueError(f"Columna clave '{col_key}' no encontrada en el CSV.")
+
+        def key_func(row):
+            k = row[col_key]
+            return float(k) if numeric_key else k
+
+        buffer = []
+        for row in reader:
+            buffer.append(row)
+            if len(buffer) >= block_size:
+                buffer.sort(key=key_func)
+                fd, path = tempfile.mkstemp(prefix="bloque_", suffix=".csv")
+                os.close(fd)
+                with open(path, "w", newline="", encoding="utf-8") as out:
+                    w = csv.DictWriter(out, fieldnames=fieldnames)
+                    w.writeheader()
+                    w.writerows(buffer)
+                bloques.append(path)
+                buffer.clear()
+
+        # Último bloque (remanente)
+        if buffer:
+            buffer.sort(key=key_func)
+            fd, path = tempfile.mkstemp(prefix="bloque_", suffix=".csv")
+            os.close(fd)
+            with open(path, "w", newline="", encoding="utf-8") as out:
+                w = csv.DictWriter(out, fieldnames=fieldnames)
+                w.writeheader()
+                w.writerows(buffer)
+            bloques.append(path)
+
+    return bloques, fieldnames
+
+
+def kway_merge_csv(bloques: List[str],
+                   archivo_salida: str,
+                   col_key: str,
+                   fieldnames: List[str],
+                   numeric_key: bool = False) -> None:
+    """
+    Mezcla k bloques CSV (todos ordenados por col_key) en un CSV final, ordenado.
+    Implementa k-way merge con heap (multi-vía y equilibrado por tamaño de bloques).
+    """
+    files = [open(p, "r", newline="", encoding="utf-8") for p in bloques]
+    readers = [csv.DictReader(f) for f in files]
+
+    with open(archivo_salida, "w", newline="", encoding="utf-8") as out:
+        writer = csv.DictWriter(out, fieldnames=fieldnames)
+        writer.writeheader()
+
+        def key_val(row):
+            k = row[col_key]
+            return float(k) if numeric_key else k
+
+        heap = []
+        for idx, r in enumerate(readers):
+            try:
+                row = next(r)
+            except StopIteration:
+                row = None
+            if row is not None:
+                heapq.heappush(heap, (key_val(row), idx, row))
+
+        while heap:
+            _, idx, row = heapq.heappop(heap)
+            writer.writerow(row)
+            try:
+                nxt = next(readers[idx])
+            except StopIteration:
+                nxt = None
+            if nxt is not None:
+                heapq.heappush(heap, (key_val(nxt), idx, nxt))
+
+    for f in files:
+        f.close()
+    for p in bloques:
+        os.remove(p)
+
+
+def agregar_totales_por_cliente(archivo_ordenado: str,
+                                col_cliente: str,
+                                col_total: str,
+                                archivo_salida_agregados: str = "gasto_por_cliente.csv") -> Tuple[str, float]:
+    """
+    Recorre el CSV ordenado por cliente, acumula el gasto por cliente y escribe
+    un CSV con totales. Devuelve (top_cliente, top_total).
+    """
+    top_cliente, top_total = None, 0.0
+    with open(archivo_ordenado, "r", newline="", encoding="utf-8") as f_in, \
+         open(archivo_salida_agregados, "w", newline="", encoding="utf-8") as f_out:
+        reader = csv.DictReader(f_in)
+        writer = csv.DictWriter(f_out, fieldnames=[col_cliente, "gasto_total"])
+        writer.writeheader()
+
+        cliente_actual = None
+        acumulado = 0.0
+
+        for row in reader:
+            cliente = row[col_cliente]
+            total = float(row[col_total])
+            if cliente_actual is None:
+                cliente_actual = cliente
+                acumulado = total
+            elif cliente == cliente_actual:
+                acumulado += total
+            else:
+                writer.writerow({col_cliente: cliente_actual, "gasto_total": f"{acumulado:.2f}"})
+                if acumulado > top_total:
+                    top_total = acumulado
+                    top_cliente = cliente_actual
+                cliente_actual = cliente
+                acumulado = total
+
+        # último cliente
+        if cliente_actual is not None:
+            writer.writerow({col_cliente: cliente_actual, "gasto_total": f"{acumulado:.2f}"})
+            if acumulado > top_total:
+                top_total = acumulado
+                top_cliente = cliente_actual
+
+    return top_cliente, top_total
+
+
+def ordenar_y_encontrar_top(archivo_entrada: str,
+                            col_cliente: str = "cliente",
+                            col_total: str = "total",
+                            block_size: int = 50_000) -> None:
+    """
+    Pipeline completo:
+    1) Divide en bloques ordenados por cliente
+    2) Mezcla k-vías en 'ventas_ordenadas_por_cliente.csv'
+    3) Agrega y muestra el cliente con mayor gasto total
+    """
+    bloques, fieldnames = dividir_en_bloques_csv(
+        archivo_entrada, col_key=col_cliente, block_size=block_size, numeric_key=False
+    )
+
+    archivo_ordenado = "ventas_ordenadas_por_cliente.csv"
+    kway_merge_csv(
+        bloques, archivo_ordenado, col_key=col_cliente,
+        fieldnames=fieldnames, numeric_key=False
+    )
+
+    top_cliente, top_total = agregar_totales_por_cliente(
+        archivo_ordenado, col_cliente=col_cliente, col_total=col_total,
+        archivo_salida_agregados="gasto_por_cliente.csv"
+    )
+
+    print(f"Cliente con mayor gasto total: {top_cliente} con ${top_total:,.2f}")
+    print(f"CSV ordenado por cliente: {archivo_ordenado}")
+    print("CSV de totales: gasto_por_cliente.csv")
+
+
+# ---------------------------
+# Ejemplo mínimo de uso real
+# ---------------------------
+if __name__ == "__main__":
+    # Creamos un CSV de ejemplo (en la práctica, usa tu propio archivo grande)
+    ejemplo_path = "ventas_ejemplo.csv"
+    rows = [
+        {"fecha": "2025-09-18", "cliente": "Ana",  "total": "240.50"},
+        {"fecha": "2025-09-18", "cliente": "Luis", "total": "90"},
+        {"fecha": "2025-09-18", "cliente": "Ana",  "total": "120"},
+        {"fecha": "2025-09-19", "cliente": "Mara", "total": "300"},
+        {"fecha": "2025-09-19", "cliente": "Luis", "total": "25.75"},
+        {"fecha": "2025-09-20", "cliente": "Ana",  "total": "15.30"},
+        {"fecha": "2025-09-20", "cliente": "Mara", "total": "105.20"},
+        {"fecha": "2025-09-21", "cliente": "Javi", "total": "77.00"},
+        {"fecha": "2025-09-21", "cliente": "Luis", "total": "60.00"},
+        {"fecha": "2025-09-22", "cliente": "Mara", "total": "22.80"},
+    ]
+    with open(ejemplo_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["fecha", "cliente", "total"])
+        w.writeheader()
+        w.writerows(rows)
+
+    # Ejecuta el pipeline completo (ajusta block_size según tu RAM/archivo)
+    ordenar_y_encontrar_top(ejemplo_path, col_cliente="cliente", col_total="total", block_size=3)
